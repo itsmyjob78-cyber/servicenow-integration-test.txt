@@ -1,2 +1,34 @@
-Testing GitHub Actions integration with ServiceNow.
-This PR will validate automatic Change Request creation.
+What does this PR do? / Context
+This pull request removes the top-level licensable field from AUDIO and VIDEO content in all relevant publisher profiles, schemas, tests, and documentation. Instead, AI usage rights for these content types are now described only within the rights object. This change ensures that AUDIO and VIDEO payloads conform to updated schema requirements, and that ingestion and validation reject any payloads that still include a top-level licensable. Documentation has been updated to clearly explain this policy and its exceptions.
+
+Schema and Code Changes
+
+Removed the licensable field from the AudioTransformSchema and VideoTransformSchema, as well as all corresponding TypeScript interfaces and implementation logic in publisher profiles for AUDIO and VIDEO (AUDIO.ts, ALLESSEH.ts, NEWSUK.audio.ts, NYPOST.ts, NYPOST_AUDIO_DUMP.ts). [1] [2] [3] [4] [5] [6] [7] [8] [9] [10] [11]
+Test Updates
+
+Updated and added tests to verify that AUDIO and VIDEO content no longer include a top-level licensable field, and that schemas reject payloads containing it. Adjusted test fixtures and expectations accordingly. [1] [2] [3] [4] [5] [6] [7] [8] [9] [10] [11] [12] [13]
+Documentation
+
+Updated documentation to clarify that AUDIO and VIDEO content do not accept or emit a top-level licensable field, and described the new policy and its exceptions. [1] [2]
+Behavioral Clarifications
+
+Ensured that the live ingestion pipeline does not set or expect a licensable field for AUDIO or VIDEO, and clarified in tests and docs that only the backfill or specific legacy cases may set it. [1] [2]
+Output Fixture Updates
+
+Removed the licensable field from all relevant output JSON fixtures for AUDIO and VIDEO content. [1] [2] [3] [4] [5]
+These changes bring the codebase, schemas, tests, and documentation into alignment with the new ingestion policy for AI usage rights on AUDIO and VIDEO content.
+
+What are the relevant tickets?
+GMSCE-580 / GMSDD-#
+
+Type of change
+ New feature (non-breaking change which adds functionality)
+ Bug fix (non-breaking change which fixes an issue)
+ Chore (e.g. improves readability or does some small fixes without causing ANY impact
+Checklist
+ I added at least 2 reviewers
+ PR is based on the right branch
+ I have added unit tests and all run without errors
+ I have added necessary documentation (if appropriate)
+Link to branch and/or PR's related
+https://github.com/newscorp-ghfb/nchq-gcapi/pull/
