@@ -1,12 +1,14 @@
+
 name: PR to ServiceNow Change Sync
 
 on:
-  pull_request:
+  pull_request_target:
     types: [labeled, closed]
 
 permissions:
   contents: read
   pull-requests: write
+  issues: write
 
 concurrency:
   group: servicenow-pr-${{ github.event.pull_request.number }}
@@ -16,20 +18,27 @@ jobs:
   sync-servicenow:
     if: >-
       (github.event.action == 'labeled' &&
-       github.event.label.name == 'servicenow-change') ||
+       github.event.label.name == 'servicenow-change' &&
+       github.event.pull_request.state == 'open') ||
       (github.event.action == 'closed' &&
        github.event.pull_request.merged == true &&
        contains(github.event.pull_request.labels.*.name, 'servicenow-change'))
+
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Create or update ServiceNow Change Request
+
         env:
           SN_INSTANCE: ${{ vars.SN_INSTANCE }}
-          SN_CI_SYS_ID: f58112fc8324d750bfeb66d0deaad3d5
-          SN_GROUP_SYS_ID: 2024def08364d750bfeb66d0deaad3c8
+          SN_SCOPE: ${{ vars.SN_SCOPE }}
+          SN_CI_SYS_ID: ${{ vars.SN_CI_SYS_ID }}
+          SN_GROUP_SYS_ID: ${{ vars.SN_GROUP_SYS_ID }}
+
           SN_CLIENT_ID: ${{ secrets.SN_CLIENT_ID }}
           SN_CLIENT_SECRET: ${{ secrets.SN_CLIENT_SECRET }}
+
           PR_URL: ${{ github.event.pull_request.html_url }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -41,80 +50,178 @@ jobs:
           PR_ACTION: ${{ github.event.action }}
           PR_MERGED_AT: ${{ github.event.pull_request.merged_at }}
           PR_MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+
           GH_TOKEN: ${{ github.token }}
+
         shell: bash
+
         run: |
           set -euo pipefail
 
+          echo "Starting ServiceNow integration..."
+
+          # Validate GitHub configuration
+
           : "${SN_INSTANCE:?Missing SN_INSTANCE variable}"
+          : "${SN_SCOPE:?Missing SN_SCOPE variable}"
           : "${SN_CLIENT_ID:?Missing SN_CLIENT_ID secret}"
           : "${SN_CLIENT_SECRET:?Missing SN_CLIENT_SECRET secret}"
+          : "${SN_CI_SYS_ID:?Missing SN_CI_SYS_ID variable}"
+          : "${SN_GROUP_SYS_ID:?Missing SN_GROUP_SYS_ID variable}"
 
           INSTANCE="${SN_INSTANCE%/}"
           API="${INSTANCE}/api/now/table/change_request"
 
+          if [[ ! "$INSTANCE" =~ ^https://[a-zA-Z0-9-]+\.service-now\.com$ ]]; then
+            echo "::error::Invalid ServiceNow instance URL."
+            exit 1
+          fi
+
+          if [[ ! "$SN_CI_SYS_ID" =~ ^[a-fA-F0-9]{32}$ ]]; then
+            echo "::error::Invalid Configuration Item sys_id."
+            exit 1
+          fi
+
+          if [[ ! "$SN_GROUP_SYS_ID" =~ ^[a-fA-F0-9]{32}$ ]]; then
+            echo "::error::Invalid Assignment Group sys_id."
+            exit 1
+          fi
+
+          CURL_OPTIONS=(
+            --silent
+            --show-error
+            --fail-with-body
+            --connect-timeout 15
+            --max-time 60
+          )
+
+          # STEP 1: Generate OAuth access token
+
           echo "Requesting ServiceNow OAuth token..."
 
-          TOKEN_RESPONSE=$(curl --fail-with-body -sS \
+          if ! TOKEN_RESPONSE=$(curl "${CURL_OPTIONS[@]}" \
             -X POST "${INSTANCE}/oauth_token.do" \
             -H "Content-Type: application/x-www-form-urlencoded" \
             --data-urlencode "grant_type=client_credentials" \
             --data-urlencode "client_id=${SN_CLIENT_ID}" \
-            --data-urlencode "client_secret=${SN_CLIENT_SECRET}")
+            --data-urlencode "client_secret=${SN_CLIENT_SECRET}" \
+            --data-urlencode "scope=${SN_SCOPE}"); then
 
-          ACCESS_TOKEN=$(jq -er '.access_token' <<< "$TOKEN_RESPONSE")
+            echo "::error::ServiceNow OAuth authentication failed."
+            exit 1
+          fi
+
+          ACCESS_TOKEN=$(jq -er \
+            '.access_token | select(type == "string" and length > 0)' \
+            <<< "$TOKEN_RESPONSE")
+
           echo "::add-mask::${ACCESS_TOKEN}"
+
+          TOKEN_SCOPE=$(jq -r '.scope // empty' <<< "$TOKEN_RESPONSE")
+
+          if [[ " $TOKEN_SCOPE " != *" $SN_SCOPE "* ]]; then
+            echo "::error::Required OAuth scope is missing."
+            exit 1
+          fi
+
           unset TOKEN_RESPONSE
+
+          echo "OAuth authentication successful."
+          echo "Required OAuth scope verified."
+
+          # STEP 2: Search for existing Change Request
 
           echo "Checking for existing Change Request..."
 
-          LOOKUP=$(curl --fail-with-body -sS -G "${API}" \
+          if ! LOOKUP=$(curl "${CURL_OPTIONS[@]}" \
+            -G "${API}" \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             -H "Accept: application/json" \
             --data-urlencode "sysparm_query=correlation_id=${PR_URL}" \
             --data-urlencode "sysparm_fields=sys_id,number" \
-            --data-urlencode "sysparm_limit=1")
+            --data-urlencode "sysparm_limit=2"); then
+
+            echo "::error::ServiceNow GET API request failed."
+            printf '%s\n' "$LOOKUP" | jq -c '.error // empty' || true
+            exit 1
+          fi
+
+          jq -e '.result | type == "array"' \
+            <<< "$LOOKUP" > /dev/null
+
+          COUNT=$(jq '.result | length' <<< "$LOOKUP")
+
+          if [ "$COUNT" -gt 1 ]; then
+            echo "::error::Multiple linked Change Requests found."
+            exit 1
+          fi
 
           SYS_ID=$(jq -r '.result[0].sys_id // empty' <<< "$LOOKUP")
           CHG_NUM=$(jq -r '.result[0].number // empty' <<< "$LOOKUP")
 
+          # STEP 3: Update work notes when PR is merged
+
           if [ "$PR_ACTION" = "closed" ]; then
+
             if [ -z "$SYS_ID" ]; then
-              echo "No linked Change Request found. Nothing to update."
+              echo "::warning::No linked Change Request found."
               exit 0
             fi
 
-            NOTE=$(printf \
-              'GitHub PR #%s was merged.\nRepository: %s\nPR: %s\nMerged by: %s\nMerged at: %s' \
-              "$PR_NUMBER" "$PR_REPO" "$PR_URL" \
-              "$PR_MERGED_BY" "$PR_MERGED_AT")
+            echo "Updating existing Change Request: ${CHG_NUM}"
 
-            PAYLOAD=$(jq -n --arg note "$NOTE" \
+            NOTE=$(printf \
+              'GitHub PR #%s was merged successfully.\nRepository: %s\nPull Request: %s\nMerged by: %s\nMerged at: %s' \
+              "$PR_NUMBER" \
+              "$PR_REPO" \
+              "$PR_URL" \
+              "$PR_MERGED_BY" \
+              "$PR_MERGED_AT")
+
+            PAYLOAD=$(jq -n \
+              --arg note "$NOTE" \
               '{work_notes: $note}')
 
-            curl --fail-with-body -sS -X PATCH "${API}/${SYS_ID}" \
+            if ! UPDATE_RESPONSE=$(curl "${CURL_OPTIONS[@]}" \
+              -X PATCH "${API}/${SYS_ID}" \
               -H "Authorization: Bearer ${ACCESS_TOKEN}" \
               -H "Content-Type: application/json" \
               -H "Accept: application/json" \
-              --data "$PAYLOAD" > /dev/null
+              --data "$PAYLOAD"); then
 
-            echo "Updated work notes for ${CHG_NUM}."
-            echo "Change Request remains open."
+              echo "::error::ServiceNow PATCH API request failed."
+              printf '%s\n' "$UPDATE_RESPONSE" | jq -c '.error // empty' || true
+              exit 1
+            fi
+
+            echo "Work notes updated successfully for ${CHG_NUM}."
+            echo "Change Request state was not modified."
+
             exit 0
           fi
+
+          # STEP 4: Prevent duplicate Change Requests
 
           if [ -n "$SYS_ID" ]; then
-            echo "Existing Change Request: ${CHG_NUM}"
-            echo "No duplicate created."
+
+            echo "Existing Change Request found: ${CHG_NUM}"
+            echo "No duplicate Change Request created."
+
             exit 0
           fi
+
+          # STEP 5: Prepare Change Request details
 
           PLANNED_START=$(date -u '+%Y-%m-%d %H:%M:%S')
 
           DESCRIPTION=$(printf \
-            'Repository: %s\nPull Request: %s\nAuthor: %s\nSource branch: %s\nTarget branch: %s\n\nPR description:\n%s' \
-            "$PR_REPO" "$PR_URL" "$PR_AUTHOR" \
-            "$PR_BRANCH" "$PR_BASE" "$PR_BODY")
+            'Repository: %s\nPull Request: %s\nAuthor: %s\nSource branch: %s\nTarget branch: %s\n\nPR Description:\n%s' \
+            "$PR_REPO" \
+            "$PR_URL" \
+            "$PR_AUTHOR" \
+            "$PR_BRANCH" \
+            "$PR_BASE" \
+            "$PR_BODY")
 
           PAYLOAD=$(jq -n \
             --arg title "GitHub PR #${PR_NUMBER}: ${PR_TITLE}" \
@@ -138,18 +245,40 @@ jobs:
               risk: "3"
             }')
 
-          RESPONSE=$(curl --fail-with-body -sS -X POST "${API}" \
+          # STEP 6: Create ServiceNow Change Request
+
+          echo "Creating ServiceNow Change Request..."
+
+          if ! RESPONSE=$(curl "${CURL_OPTIONS[@]}" \
+            -X POST "${API}" \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             -H "Content-Type: application/json" \
             -H "Accept: application/json" \
-            --data "$PAYLOAD")
+            --data "$PAYLOAD"); then
 
-          CHG_NUM=$(jq -er '.result.number' <<< "$RESPONSE")
-          SYS_ID=$(jq -er '.result.sys_id' <<< "$RESPONSE")
+            echo "::error::ServiceNow POST API request failed."
+            printf '%s\n' "$RESPONSE" | jq -c '.error // empty' || true
+            exit 1
+          fi
+
+          CHG_NUM=$(jq -er \
+            '.result.number | select(type == "string" and length > 0)' \
+            <<< "$RESPONSE")
+
+          SYS_ID=$(jq -er \
+            '.result.sys_id | select(type == "string" and length > 0)' \
+            <<< "$RESPONSE")
 
           echo "Created ServiceNow Change Request: ${CHG_NUM}"
 
+          # STEP 7: Add Change Request link to GitHub PR
+
           SN_URL="${INSTANCE}/change_request.do?sys_id=${SYS_ID}"
 
-          gh pr comment "$PR_URL" \
-            --body "ServiceNow Change Request created: [${CHG_NUM}](${SN_URL}). The change will remain open after this PR is merged."
+          if ! gh pr comment "$PR_URL" \
+            --body "ServiceNow Change Request created: [${CHG_NUM}](${SN_URL}). The change will remain open after this PR is merged."; then
+
+            echo "::warning::Change Request created, but GitHub PR comment failed."
+          fi
+
+          echo "ServiceNow integration completed successfully."
