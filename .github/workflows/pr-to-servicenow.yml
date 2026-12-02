@@ -234,7 +234,7 @@ jobs:
               short_description: $title,
               description: $description,
               correlation_id: $correlation,
-              type: "normal",
+              type: "standard",
               category: "Other",
               cmdb_ci: $ci,
               assignment_group: $group,
